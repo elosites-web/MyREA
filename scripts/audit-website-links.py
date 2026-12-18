@@ -17,10 +17,7 @@ from urllib.request import Request, urlopen
 import idna
 
 from website import authored_markdown
-from website_references import html_references, markdown_references, split_reference
-
-
-URL_EDGE_SPACE = "".join(map(chr, range(0x21)))
+from website_references import URL_EDGE_SPACE, html_references, markdown_references, split_reference
 
 
 @lru_cache(maxsize=None)
@@ -174,11 +171,17 @@ def probe_url(value):
                 assets = data.get("assets") if isinstance(data, dict) else None
                 if not isinstance(assets, list):
                     return dict(result, status="unknown", reason="Missing GitHub release asset inventory")
-                names = [asset.get("name") if isinstance(asset, dict) else None for asset in assets]
-                if target.release_asset not in names:
+                matches = [
+                    asset for asset in assets
+                    if isinstance(asset, dict) and asset.get("name") == target.release_asset
+                ]
+                if not matches:
+                    names = (asset.get("name") if isinstance(asset, dict) else None for asset in assets)
                     if not all(isinstance(name, str) and name for name in names):
                         return dict(result, status="unknown", reason="Incomplete GitHub release asset names")
                     return dict(result, status="broken", reason="Release asset is missing")
+                if not any(asset.get("state") == "uploaded" for asset in matches):
+                    return dict(result, status="unknown", reason="GitHub release asset upload is unconfirmed")
             return dict(result, status="ok", via="gh api", endpoint=target.endpoint)
         if url.netloc != authored_netloc or not url.path.isascii() or not url.query.isascii():
             def encode_match(match):

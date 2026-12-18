@@ -17,7 +17,7 @@ import yaml
 from website_references import html_named_anchors, render_markdown
 from website import PageMetadata, NOTES_FIXTURES, SITE_ORIGIN, authored_markdown, link_relations, page_url, ranked_contributors, social_image_path, sync_pages
 from website_i18n import is_language_code
-from website_references import markdown_references, parse_markdown, reference_attributes, split_reference
+from website_references import markdown_references, parse_markdown, reference_attributes, split_reference, srcset_references
 
 LEGACY_ORIGIN = "morluto.github.io"
 PNG_END_CHUNK = b"\x00\x00\x00\x00IEND\xae\x42\x60\x82"
@@ -49,7 +49,7 @@ def markdown_ids(source):
             for child in token.children or ():
                 if child.type == "html_inline":
                     parser.feed(child.content)
-        if token.type != "heading_open":
+        if token.type != "heading_open" or parser.template_depth:
             continue
         text = "".join(heading_text(tokens[index + 1].children or ())).lower()
         slug = "".join(c for c in text if c in "-_ " or unicodedata.category(c)[0] in "LMN").replace(" ", "-")
@@ -132,7 +132,7 @@ def check_repository_links(root):
                         errors.append(f"{label}: missing repository file: {reference}")
                 continue
             if url.hostname == "github.com":
-                match = re.match(r"^/morluto/rea/(?:blob|tree)/main/(.+)$", url.path)
+                match = re.match(r"^/morluto/rea/(?:blob|tree)/(?:refs/heads/)?main/(.+)$", url.path)
                 if not match:
                     continue
                 target = resolve_target(root / unquote(match[1]))
@@ -172,7 +172,7 @@ class HtmlReferences(PageMetadata):
         self.h1_count = 0
         self.text = []
         self.copy_targets = []
-        self.empty_sources = []
+        self.empty_asset_attributes = []
 
     def handle_starttag(self, tag, attrs):
         inside_template = self.template_depth > 0
@@ -189,9 +189,10 @@ class HtmlReferences(PageMetadata):
         uses_src = tag in {"img", "script", "video", "audio", "source", "track", "embed", "iframe", "frame"} or (
             tag == "input" and (attributes.get("type") or "").lower() == "image"
         )
-        if uses_src and "src" in attributes and not (attributes["src"] or "").strip(" \t\n\r\f"):
-            self.empty_sources.append(tag)
-            del attributes["src"]
+        for attribute, applies in (("src", uses_src), ("poster", tag == "video")):
+            if applies and attribute in attributes and not (attributes[attribute] or "").strip(" \t\n\r\f"):
+                self.empty_asset_attributes.append((tag, attribute))
+                del attributes[attribute]
         if tag == "a" and attributes.get("name"):
             self.has_named_anchors = True
         identifier = attributes.get("id")
@@ -203,6 +204,7 @@ class HtmlReferences(PageMetadata):
             reference = attributes.get(attribute)
             if reference is not None:
                 self.references.append(reference)
+        self.references.extend(srcset_references(tag, attributes.get("srcset")))
         if attributes.get("data-copy"):
             self.copy_targets.append(attributes["data-copy"])
 
@@ -221,7 +223,8 @@ class HtmlReferences(PageMetadata):
             self.canonicals.append(attributes.get("href") or "")
 
     def handle_page_text(self, data):
-        self.text.append(data)
+        if self.cdata_elem not in ("script", "style"):
+            self.text.append(data)
 
 
 def check_search_metadata(site, pages, unreadable=()):
@@ -427,8 +430,8 @@ def check_site(site):
         resolve_relative = cache(Path.resolve)
         for identifier in page.duplicate_ids:
             errors.append(f"{label}: duplicate ID {identifier!r}")
-        for tag in page.empty_sources:
-            errors.append(f"{label}: empty src on <{tag}>")
+        for tag, attribute in page.empty_asset_attributes:
+            errors.append(f"{label}: empty {attribute} on <{tag}>")
         for identifier in page.copy_targets:
             if identifier not in page.ids:
                 errors.append(f"{label}: missing copy target: {identifier}")

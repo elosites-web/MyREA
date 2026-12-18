@@ -10,8 +10,16 @@ import { splitsSurrogatePair } from "../kernel/hasUnpairedSurrogate.js";
 
 export const jsonStringCodeUnits = (value: string): number => {
   let length = value.length + 2;
-  const start = value.length >= 32 ? jsonEscapeOrSurrogateIndex(value) : 0;
-  for (let index = start; index < value.length; index += 1) {
+  let index = value.length >= 32 ? jsonEscapeOrSurrogateIndex(value) : 0;
+  while (value.length - index >= JSON_STRING_CHUNK_CODE_UNITS) {
+    const end = jsonStringChunkEnd(value, index);
+    const part = value.slice(index, end);
+    const extra = JSON.stringify(part).length - 2 - part.length;
+    length += extra;
+    index = end;
+    if (extra >= part.length) break;
+  }
+  for (; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
     if (code === 34 || code === 92) length += 1;
     else if (code < 32) length += jsonControlEscapeLength(code) - 1;
@@ -180,21 +188,53 @@ export function* bufferedJsonParts(parts: Iterable<string>): Generator<string> {
   if (buffer !== "") yield buffer;
 }
 
+const MAX_CACHED_ROW_KEYS = 64;
+
 export class JsonKeyEncoder {
   readonly #keys = new Map<string, string>();
   readonly #budget = new Budget(JSON_STRING_CHUNK_CODE_UNITS);
+
+  #orders:
+    | Array<
+        | {
+            readonly observed: readonly string[];
+            readonly sorted: readonly string[];
+          }
+        | undefined
+      >
+    | undefined;
+
+  constructor(readonly suffix: "" | ":" = "") {}
+
+  order(keys: string[]): readonly string[] {
+    if (keys.length > MAX_CACHED_ROW_KEYS) return keys.sort();
+    const orders = (this.#orders ??= []);
+    const known = orders[keys.length];
+    if (known !== undefined) {
+      for (let index = 0; index < keys.length; index++) {
+        if (keys[index] !== known.observed[index]) return keys.sort();
+      }
+      return known.sorted;
+    }
+    const units = keys.reduce((total, key) => total + key.length + 1, 0);
+    if (!this.#budget.tryCharge(units)) return keys.sort();
+    const sorted = Object.freeze(keys.toSorted());
+    orders[keys.length] = { observed: keys.slice(), sorted };
+    return sorted;
+  }
 
   encode(key: string): string | undefined {
     if (key.length > JSON_STRING_CHUNK_CODE_UNITS) return undefined;
     const saved = this.#keys.get(key);
     if (saved !== undefined) return saved;
-    const text = JSON.stringify(key);
+    const text = JSON.stringify(key) + this.suffix;
     if (this.#budget.tryCharge(text.length)) this.#keys.set(key, text);
     return text;
   }
 
   clear(): void {
     this.#keys.clear();
+    this.#orders = undefined;
     this.#budget.restore(0);
   }
 }

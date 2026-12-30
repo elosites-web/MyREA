@@ -45,6 +45,17 @@ export const hasPsxExeMagic = (prefix: Uint8Array): boolean =>
   Buffer.from(prefix.subarray(0, PSX_EXE_MAGIC.length)).toString("latin1") ===
     PSX_EXE_MAGIC;
 
+const PSX_EXE_TAG_BYTES = "PS-X".length;
+
+const hasTruncatedPsxExeMagic = (
+  prefix: Uint8Array,
+  fileSize: number,
+): boolean =>
+  fileSize >= PSX_EXE_TAG_BYTES &&
+  fileSize < PSX_EXE_MAGIC.length &&
+  prefix.length === fileSize &&
+  PSX_EXE_MAGIC.startsWith(Buffer.from(prefix).toString("latin1"));
+
 const truncatedHeader = (fileSize: number) =>
   truncatedInput(
     PSX_EXE_FORMAT,
@@ -61,7 +72,8 @@ export const psxExeRecognition = (
   fileSize: number,
 ): { readonly state: "recognized" } | undefined => {
   if (!Number.isSafeInteger(fileSize) || fileSize < 0) return undefined;
-  if (!hasPsxExeMagic(prefix)) return undefined;
+  if (!hasPsxExeMagic(prefix) && !hasTruncatedPsxExeMagic(prefix, fileSize))
+    return undefined;
   return { state: "recognized" };
 };
 
@@ -88,7 +100,7 @@ export const parsePsxExe = (
       `The file size ${String(fileSize)} is not a non-negative integer.`,
       { offset: 0, field: "header" },
     );
-  if (!hasPsxExeMagic(header))
+  if (!hasPsxExeMagic(header) && !hasTruncatedPsxExeMagic(header, fileSize))
     throw malformedInput(
       PSX_EXE_FORMAT,
       `The file does not start with "${PSX_EXE_MAGIC}".`,
@@ -104,6 +116,12 @@ export const parsePsxExe = (
   const reader = BinaryReader.fromView(header, true, PSX_EXE_FORMAT);
   const word = (at: number): number => reader.u32(at);
   const limitations: string[] = [];
+  const reserved = header.subarray(0x38, 0x4c);
+  const firstReservedNonzero = reserved.findIndex((byte) => byte !== 0);
+  if (firstReservedNonzero >= 0)
+    limitations.push(
+      `PS-X EXE header reserved bytes at 0x38..0x4B contain ${String(reserved.filter((byte) => byte !== 0).length)} nonzero byte(s), the first at offset 0x${(0x38 + firstReservedNonzero).toString(16)}; they are not interpreted.`,
+    );
 
   const text = {
     address: word(PSX_EXE_FIELD.textAddress),

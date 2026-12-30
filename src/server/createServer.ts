@@ -4,10 +4,10 @@ import {
 } from "../composition/capabilityServices.js";
 import { HOST_PLATFORM, type HostPlatform } from "../platform/HostPlatform.js";
 import {
-  isToolFamilyAdvertised,
   registerToolFamilies,
+  toolFamilyScope,
 } from "../contracts/toolFamilyIds.js";
-import { toolFamilyId } from "../contracts/toolFamilies.js";
+import { selectsTool } from "../contracts/toolFamilies.js";
 import { SCOPED_NO_TARGET_RECOVERY } from "./recoveryInstructions.js";
 import { AnalysisSettings } from "../application/AnalysisSettings.js";
 import { parseMcpInputBudget } from "../config/mcpInputBudget.js";
@@ -30,6 +30,7 @@ import { promptsForToolFamilies } from "../contracts/promptToolFamilyScope.js";
 import { retainedDebuggerDiagnostics } from "../process/ownedDebuggerCleanupError.js";
 import { snapshotEnvironment } from "../process/snapshotEnvironment.js";
 import { createByteEntropyService } from "../composition/binaryDiagnostics/byteEntropy.js";
+import { createFileBytesService } from "../composition/binaryDiagnostics/fileBytes.js";
 import { createFileStringsService } from "../composition/binaryDiagnostics/fileStrings.js";
 import { FridaInstrumentationService } from "../application/frida/FridaInstrumentationService.js";
 import { EvidenceMcpServer } from "./EvidenceMcpServer.js";
@@ -37,7 +38,7 @@ import { catalogIdentityForToolFamilies } from "../contracts/catalog/catalogIden
 import { parseMcpToolFamilies } from "../config/mcpToolFamilies.js";
 import { parseMcpToolCatalogProfile } from "../config/mcpToolCatalogProfile.js";
 import { createToolResultDelivery } from "./toolResult.js";
-import { summarizeOverBudgetEvidence } from "../application/analysisView/AnalysisViewService.js";
+import { summarizeOverBudgetEvidenceCooperatively } from "../application/analysisView/AnalysisViewService.js";
 import type { ToolResultDelivery } from "./ToolResultDelivery.js";
 import { parseMcpResponseBudget } from "../config/mcpResponseBudget.js";
 import { parseMcpOutputSchemaProfile } from "../config/mcpOutputSchemaProfile.js";
@@ -53,6 +54,7 @@ import type { Logger } from "pino";
 import { JavaScriptRecoveryService } from "../application/javascript/JavaScriptRecoveryService.js";
 import { AndroidAnalysisService } from "../application/android/AndroidAnalysisService.js";
 import {
+  createJvmAnalysisService,
   createJebAnalysisService,
   createPcapAnalysisService,
   createApktoolResourceAnalysisService,
@@ -61,7 +63,7 @@ import {
 import { AdbDeviceAnalysisService } from "../application/adb/AdbDeviceAnalysisService.js";
 import { registerGuidedPrompts } from "./registerPrompts.js";
 import { registerSessionTools } from "./registerSessionTools.js";
-import type { AvailabilityPolicy } from "../application/CapabilityInventory.js";
+import type { AvailabilityPolicy } from "../application/CapabilityAvailability.js";
 import { sessionAvailabilityPolicy } from "./sessionAvailabilityPolicy.js";
 import {
   withAdmittedAnalysis,
@@ -111,8 +113,10 @@ const createMcpServer = (
     {
       capabilities: {},
       maxToolInputElements: configured.value,
-      instructions: serverInstructions(session !== undefined, (tool) =>
-        isToolFamilyAdvertised(advertisedToolFamilies, toolFamilyId(tool)),
+      instructions: serverInstructions(
+        session !== undefined,
+        advertisedToolFamilies,
+        (tool) => selectsTool(advertisedToolFamilies, tool),
       ),
     },
     session === undefined
@@ -171,13 +175,10 @@ export const createServer = (
     advertisedToolFamilies === undefined
       ? baseDelivery
       : baseDelivery.withRetainedRecoveryTools({
-          page: isToolFamilyAdvertised(
+          page: selectsTool(advertisedToolFamilies, "inspect_analysis_view"),
+          exportBundle: selectsTool(
             advertisedToolFamilies,
-            toolFamilyId("inspect_analysis_view"),
-          ),
-          exportBundle: isToolFamilyAdvertised(
-            advertisedToolFamilies,
-            toolFamilyId("export_evidence_bundle"),
+            "export_evidence_bundle",
           ),
         });
   const noTargetRecovery = scopedNoTargetRecovery(
@@ -197,6 +198,9 @@ export const createServer = (
   });
   const {
     evmInterface,
+    solidityMetadata,
+    soliditySourceMap,
+    solidityAbiPayload,
     sqliteDatabase,
     binaryLayout,
     recordedCrash,
@@ -224,15 +228,19 @@ export const createServer = (
     nativeInitializers,
     elfUnwindRanges,
     appleIps,
+    provisioningProfile,
+    privacyManifest,
     kernelModule,
     kernelBuildConfig,
     peLoadConfig,
+    cppClasses,
     peUnwindRanges,
     machoFunctionStarts,
     peOverlay,
     binaryHardening,
     peCertificates,
     peImports,
+    windowsMinidump,
     windowsShortcut,
     firmwareArchitectureCandidates,
     electronFuses,
@@ -248,7 +256,9 @@ export const createServer = (
     managedFeatureInventory,
     debPackage,
     mavenGradleMetadata,
+    jvmDebugMetadata,
     dwarfUnits,
+    delphiMap,
     nativeToolchain,
     elfDependencies,
     webNetworkCapture,
@@ -269,6 +279,7 @@ export const createServer = (
     signalRecording,
     webRuntime,
     apktool,
+    jvm,
     jeb,
     adbDevice,
     cutter,
@@ -424,6 +435,7 @@ export const createServer = (
         binaryLayout,
         byteEntropy: createByteEntropyService(artifactResources),
         fileStrings: createFileStringsService(artifactResources),
+        fileBytes: createFileBytesService(artifactResources),
         peResources,
         uniffiLibrary,
         labviewArtifact,
@@ -437,9 +449,12 @@ export const createServer = (
         nativeInitializers,
         elfUnwindRanges,
         appleIps,
+        provisioningProfile,
+        privacyManifest,
         kernelModule,
         kernelBuildConfig,
         peLoadConfig,
+        cppClasses,
         peUnwindRanges,
         machoFunctionStarts,
         peOverlay,
@@ -447,10 +462,12 @@ export const createServer = (
         binaryHardening,
         peCertificates,
         peImports,
+        windowsMinidump,
         windowsShortcut,
         firmwareArchitectureCandidates,
         recordedCrash,
         dwarfUnits,
+        delphiMap,
         nativeToolchain,
         elfDependencies,
       });
@@ -471,6 +488,9 @@ export const createServer = (
         modelArtifact,
         gpuCodeObjects,
         evmInterface,
+        solidityMetadata,
+        soliditySourceMap,
+        solidityAbiPayload,
         goBinary,
         il2cppMetadata,
         rustBinary,
@@ -492,6 +512,7 @@ export const createServer = (
         packetCapture,
         signalRecording,
         mavenGradleMetadata,
+        jvmDebugMetadata,
       });
     },
     managed: () => {
@@ -537,6 +558,7 @@ export const createServer = (
       registerServices({
         apktoolAnalysis: createApktoolResourceAnalysisService(apktool),
       }),
+    jvm: () => registerServices({ jvmAnalysis: createJvmAnalysisService(jvm) }),
     jeb: () => registerServices({ jebAnalysis: createJebAnalysisService(jeb) }),
     adb: () =>
       registerServices({
@@ -639,7 +661,9 @@ const selectToolResultDelivery = (
   selected: ToolResultDelivery | undefined,
 ): ToolResultDelivery => {
   if (selected !== undefined)
-    return selected.withDefaultEvidenceSummary(summarizeOverBudgetEvidence);
+    return selected.withDefaultEvidenceSummary(
+      summarizeOverBudgetEvidenceCooperatively,
+    );
   const configured = parseMcpResponseBudget(
     environment.REA_MCP_MAX_RESPONSE_BYTES,
   );
@@ -696,5 +720,5 @@ const selectAdvertisedToolFamilies = (
 ): ReadonlySet<string> | undefined => {
   const configured = parseMcpToolFamilies(environment.REA_MCP_TOOL_FAMILIES);
   if (!configured.ok) throw configured.error;
-  return configured.value === undefined ? undefined : new Set(configured.value);
+  return toolFamilyScope(configured.value);
 };

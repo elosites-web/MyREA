@@ -32,6 +32,12 @@ const UF2_FLAG_FILE_CONTAINER = 0x0000_1000;
 const UF2_FLAG_FAMILY_ID = 0x0000_2000;
 const UF2_FLAG_MD5 = 0x0000_4000;
 const UF2_FLAG_EXTENSION_TAGS = 0x0000_8000;
+const UF2_DEFINED_FLAGS =
+  UF2_FLAG_NOT_MAIN_FLASH |
+  UF2_FLAG_FILE_CONTAINER |
+  UF2_FLAG_FAMILY_ID |
+  UF2_FLAG_MD5 |
+  UF2_FLAG_EXTENSION_TAGS;
 const ADDRESS_SPACE = 0x1_0000_0000;
 const NAMED_GROUPS = 4;
 
@@ -81,9 +87,13 @@ interface NumberingFacts {
   readonly ambiguous: BoundedList<string>;
 }
 
+const hasUf2StartMagic = (bytes: Uint8Array): boolean =>
+  bytes.length >= 8 &&
+  readUint32At(bytes, 0, true) === UF2_MAGIC_START0 &&
+  readUint32At(bytes, 4, true) === UF2_MAGIC_START1;
+
 const magicFault = (block: Uint8Array): string | undefined =>
-  readUint32At(block, 0, true) !== UF2_MAGIC_START0 ||
-  readUint32At(block, 4, true) !== UF2_MAGIC_START1
+  !hasUf2StartMagic(block)
     ? "start magic numbers do not match"
     : readUint32At(block, UF2_BLOCK_BYTES - 4, true) !== UF2_MAGIC_END
       ? "end magic number does not match"
@@ -134,6 +144,22 @@ const groupText = (group: NumberingGroup): string =>
 
 export const hasUf2Block = (prefix: Uint8Array): boolean =>
   prefix.length >= UF2_BLOCK_BYTES && magicFault(prefix) === undefined;
+
+export const recognizeUf2 = (
+  prefix: Uint8Array,
+  fileSize: number,
+):
+  | { readonly state: "recognized" }
+  | { readonly state: "refused"; readonly reason: string }
+  | undefined => {
+  if (hasUf2Block(prefix)) return { state: "recognized" };
+  if (fileSize >= UF2_BLOCK_BYTES || !hasUf2StartMagic(prefix))
+    return undefined;
+  return {
+    state: "refused",
+    reason: `UF2 block requires ${String(UF2_BLOCK_BYTES)} bytes; the file ends at offset ${String(fileSize)}`,
+  };
+};
 
 export const createUf2Decoder = (
   fileBytes: number,
@@ -204,6 +230,14 @@ class StreamingUf2Decoder implements RegionDecoder<Uf2Image> {
   #fileContainer = 0;
   #md5 = 0;
   #extensionTags = 0;
+  #undefinedFlags = 0;
+  #undefinedFlagBlocks = 0;
+  #firstUndefinedFlags:
+    | { readonly block: number; readonly flags: number }
+    | undefined;
+  #slackBlocks = 0;
+  #slackBytes = 0;
+  #firstSlack: number | undefined;
   #repeated = 0;
   #outOfOrder = 0;
   #outOfRange = 0;
@@ -297,10 +331,25 @@ class StreamingUf2Decoder implements RegionDecoder<Uf2Image> {
       this.#firstInvalid ??= { block: index, reason: fault };
       return ok(undefined);
     }
+    const undefinedFlags = (flags & ~UF2_DEFINED_FLAGS) >>> 0;
+    if (undefinedFlags !== 0) {
+      this.#undefinedFlags = (this.#undefinedFlags | undefinedFlags) >>> 0;
+      this.#undefinedFlagBlocks += 1;
+      this.#firstUndefinedFlags ??= { block: index, flags };
+    }
     const familyId =
       (flags & UF2_FLAG_FAMILY_ID) !== 0 ? readUint32At(block, 28, true) : null;
     if ((flags & UF2_FLAG_MD5) !== 0) this.#md5 += 1;
     if ((flags & UF2_FLAG_EXTENSION_TAGS) !== 0) this.#extensionTags += 1;
+    else if (!fileContainer) {
+      const reserved = (flags & UF2_FLAG_MD5) !== 0 ? UF2_MD5_BYTES : 0;
+      this.#recordSlack(
+        index,
+        block,
+        UF2_DATA_OFFSET + size + reserved,
+        UF2_DATA_OFFSET + UF2_DATA_BYTES - reserved,
+      );
+    }
     const workaround = isRp2350Workaround(block);
     const numberedPayloadAddress =
       !fileContainer && size > 0 && !workaround ? address : null;
@@ -345,6 +394,25 @@ class StreamingUf2Decoder implements RegionDecoder<Uf2Image> {
       address,
       block.subarray(UF2_DATA_OFFSET, UF2_DATA_OFFSET + size),
     );
+  }
+
+  #recordSlack(
+    index: number,
+    block: Uint8Array,
+    from: number,
+    end: number,
+  ): void {
+    let bytes = 0;
+    let first: number | undefined;
+    for (let at = from; at < end; at += 1)
+      if (block[at] !== 0) {
+        bytes += 1;
+        first ??= at;
+      }
+    if (first === undefined) return;
+    this.#slackBlocks += 1;
+    this.#slackBytes += bytes;
+    this.#firstSlack ??= index * UF2_BLOCK_BYTES + first;
   }
 
   #number(
@@ -458,6 +526,14 @@ class StreamingUf2Decoder implements RegionDecoder<Uf2Image> {
     if (this.#firstInvalid !== undefined)
       unknown.push(
         `${String(this.#invalid)} UF2 block(s) are invalid and were excluded; the first is block ${String(this.#firstInvalid.block)} at byte offset ${String(this.#firstInvalid.block * UF2_BLOCK_BYTES)}: ${this.#firstInvalid.reason}.`,
+      );
+    if (this.#firstUndefinedFlags !== undefined)
+      unknown.push(
+        `${String(this.#undefinedFlagBlocks)} UF2 block(s) set undefined UF2 flag bits (0x${this.#undefinedFlags.toString(16)}); the first is block ${String(this.#firstUndefinedFlags.block)} at byte offset ${String(this.#firstUndefinedFlags.block * UF2_BLOCK_BYTES)} with flags 0x${this.#firstUndefinedFlags.flags.toString(16)}. Those bits are not interpreted.`,
+      );
+    if (this.#firstSlack !== undefined)
+      unknown.push(
+        `${String(this.#slackBytes)} nonzero byte(s) in the data area of ${String(this.#slackBlocks)} UF2 block(s), the first at offset ${String(this.#firstSlack)}, follow the declared payload and were not examined.`,
       );
     if (numbering.missing > 0)
       unknown.push(

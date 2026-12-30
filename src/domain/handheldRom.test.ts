@@ -212,7 +212,7 @@ describe("Game Boy cartridge header", () => {
     );
   });
 
-  it("refuses a header cut short with the offset where the file ends", () => {
+  it("recognizes a header cut after its logo so parsing reports the truncated extent", () => {
     const rom = gameBoyRom().subarray(0, 0x140);
     expect(() => parseGb(rom)).toThrow(
       expect.objectContaining({
@@ -224,10 +224,14 @@ describe("Game Boy cartridge header", () => {
       }),
     );
     expect(recognize(rom)).toMatchObject({
-      state: "refused",
+      state: "recognized",
       format: "game-boy-rom",
-      reason: expect.stringContaining("file ends at offset 0x140"),
     });
+    expect(recognize(gameBoyRom().subarray(0, 0x11c))).toMatchObject({
+      state: "recognized",
+      format: "game-boy-rom",
+    });
+    expect(recognize(gameBoyRom().subarray(0, 0x11b))).toBeUndefined();
   });
 
   it("recognizes by the logo and ignores a header without it", () => {
@@ -326,6 +330,33 @@ describe("Game Boy Advance cartridge header", () => {
     ).toMatchObject({ boot_mode: null, slave_id: null });
   });
 
+  it.each([
+    ["RAM", "ram_entry", 0xc0, 0xea00_03ce],
+    ["Joybus", "joybus_entry", 0xe0, 0xea00_03c6],
+  ] as const)(
+    "checks all four instruction bytes at the multiboot %s entry",
+    (label, field, wordOffset, word) => {
+      for (const available of [0, 1, 2, 3, 4]) {
+        const rom = gbaRom({ length: 0x1000 + available });
+        rom.writeUInt32LE(word, wordOffset);
+        const image = parseGbaRom(rom, rom.length);
+        expect(image.metadata.multiboot?.[field]).toEqual({
+          instruction: word,
+          target_offset: 0x1000,
+        });
+        expect(image.limitations).toEqual(
+          available === 4
+            ? []
+            : [
+                expect.stringContaining(
+                  `multiboot ${label} entry branch targets offset 0x1000`,
+                ),
+              ],
+        );
+      }
+    },
+  );
+
   it("distinguishes a branch before the image from one targeting offset zero", () => {
     const before = gbaRom({ entryWord: 0xeaff_fffd });
     const image = parseGbaRom(before, before.length);
@@ -343,6 +374,13 @@ describe("Game Boy Advance cartridge header", () => {
     expect(valid.limitations).toEqual([]);
   });
 
+  it("keeps a cartridge entry whose last instruction byte is the last ROM byte", () => {
+    const rom = gbaRom({ length: 0x1004, entryWord: 0xea00_03fe });
+    const image = parseGbaRom(rom, rom.length);
+    expect(image.metadata.entry.target_offset).toBe(0x1000);
+    expect(image.limitations).toEqual([]);
+  });
+
   it("decodes backward branches and leaves a non-branch entry unknown", () => {
     expect(armBranchTarget(0xeaff_fffe, 0xc0)).toBe(0xc0);
     expect(armBranchTarget(0xe1a0_0000, 0)).toBeNull();
@@ -352,7 +390,7 @@ describe("Game Boy Advance cartridge header", () => {
     expect(image.limitations[0]).toContain("not an ARM branch");
   });
 
-  it("refuses a header cut short with the offset where the file ends", () => {
+  it("recognizes a header cut after its logo so parsing reports the truncated extent", () => {
     const rom = gbaRom().subarray(0, 0xb0);
     expect(() => parseGbaRom(rom, rom.length)).toThrow(
       expect.objectContaining({
@@ -364,19 +402,16 @@ describe("Game Boy Advance cartridge header", () => {
       }),
     );
     expect(recognize(rom)).toMatchObject({
-      state: "refused",
+      state: "recognized",
       format: "gba-rom",
-      reason: expect.stringContaining("file ends at offset 0xb0"),
     });
     expect(recognize(gbaRom().subarray(0, 0xa0))).toMatchObject({
-      state: "refused",
+      state: "recognized",
       format: "gba-rom",
-      reason: expect.stringContaining("file ends at offset 0xa0"),
     });
     expect(recognize(gbaRom().subarray(0, 0xb1))).toMatchObject({
-      state: "refused",
+      state: "recognized",
       format: "gba-rom",
-      reason: expect.stringContaining("file ends at offset 0xb1"),
     });
     expect(recognize(gbaRom().subarray(0, 0x9f))).toBeUndefined();
     expect(
@@ -384,9 +419,8 @@ describe("Game Boy Advance cartridge header", () => {
     ).toBeUndefined();
     const checkable = gbaRom().subarray(0, 0xb8);
     expect(recognize(checkable)).toMatchObject({
-      state: "refused",
+      state: "recognized",
       format: "gba-rom",
-      reason: expect.stringContaining("file ends at offset 0xb8"),
     });
   });
 

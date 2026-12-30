@@ -1,3 +1,4 @@
+import { truncatedAfterDebianBinaryBytes } from "../../../../src/deb/DebPackage.fixture.js";
 import { buildAndroidSparseImage } from "../../../../src/domain/firmware/androidSparseImage.fixture.js";
 import { zipArchive } from "../../../../src/domain/desktop/zipArchive.fixture.js";
 import { buildIso9660Image } from "../../../../src/domain/iso9660/iso9660.fixture.js";
@@ -12,6 +13,7 @@ import {
 import { buildUnityFs } from "../../../fixtures/unityfs.js";
 import { buildGodotPck } from "../../../fixtures/godotPck.js";
 import { buildBootImage } from "../../../fixtures/androidBootImage.js";
+import { im4p } from "../../../../src/domain/apple/image4.fixture.js";
 import { targetFailureReaders, type TargetFailureCase } from "../registry.js";
 
 const zipMemberPastEof = (): Buffer => {
@@ -198,6 +200,19 @@ const containerCases: readonly TargetFailureCase[] = [
     identity: false,
   },
   {
+    name: "image4-container-cut-short",
+    kind: "truncated",
+    bytes: () => im4p().subarray(0, 12),
+    facts: {
+      format: "apple-img4",
+      offset: 0,
+      field: "value",
+      available_bytes: 12,
+      required_bytes: im4p().length,
+    },
+    identity: false,
+  },
+  {
     name: "uf2-conflicting-rewrite",
     kind: "malformed",
     bytes: conflictingUf2,
@@ -211,5 +226,36 @@ const containerCases: readonly TargetFailureCase[] = [
 ];
 
 export default targetFailureReaders([
+  {
+    operation: "inspect_deb_package",
+    cases: [
+      {
+        name: "deb-ar-magic-cut-short",
+        kind: "truncated",
+        bytes: () => Buffer.from("!<arch>"),
+        facts: {
+          format: "deb",
+          field: "magic",
+          offset: 0,
+          available_bytes: 7,
+          required_bytes: 8,
+        },
+        identity: true,
+      },
+      {
+        name: "deb-control-member-cut-short",
+        kind: "truncated",
+        bytes: truncatedAfterDebianBinaryBytes,
+        facts: {
+          format: "deb",
+          field: "member_data",
+          offset: 132,
+          available_bytes: 5,
+          required_bytes: 64,
+        },
+        identity: true,
+      },
+    ],
+  },
   { operation: "inspect_artifact", session: true, cases: containerCases },
 ]);

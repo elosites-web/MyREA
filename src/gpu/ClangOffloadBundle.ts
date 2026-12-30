@@ -19,7 +19,7 @@ import {
   CONTAINER_SCAN_CHUNK_BYTES,
   gpuCount,
   rejectGpu,
-  rejectGpuTruncatedHeader,
+  rejectTruncatedGpuRange,
   type GpuSource,
 } from "./GpuSource.js";
 import { gpuObject } from "./GpuObject.js";
@@ -30,7 +30,8 @@ import {
 } from "./AmdGpuTarget.js";
 export const CLANG_BUNDLE_MAGIC = Buffer.from("__CLANG_OFFLOAD_BUNDLE__");
 export const CCOB_MAGIC = Buffer.from("CCOB");
-const CLANG_BUNDLE_HEADER_BYTES = 32;
+export const CLANG_BUNDLE_HEADER_BYTES = 32;
+export const CCOB_MIN_HEADER_BYTES = 20;
 const CLANG_BUNDLE_ENTRY_BYTES = 24;
 const HIP_BUNDLE_FORMAT = "hip-bundle";
 export const readClangBundleDirectory = async (
@@ -55,7 +56,7 @@ export const readClangBundleDirectory = async (
   if (!header.subarray(0, CLANG_BUNDLE_MAGIC.length).equals(CLANG_BUNDLE_MAGIC))
     rejectGpu("Invalid Clang offload bundle magic");
   if (header.length < CLANG_BUNDLE_HEADER_BYTES)
-    rejectGpuTruncatedHeader("Clang offload bundle header is truncated", {
+    rejectTruncatedGpuRange("Clang offload bundle header is truncated", {
       format: HIP_BUNDLE_FORMAT,
       offset: base,
       availableBytes: header.length,
@@ -81,6 +82,7 @@ export const readClangBundleDirectory = async (
       "HIP bundle entry count exceeds the inventory budget",
       "hip-bundle-entries",
       "entries",
+      { lowerBound: count },
     );
   const declarations: {
     object: GpuObject;
@@ -112,29 +114,37 @@ export const readClangBundleDirectory = async (
     }
 
     const nameOffset = position + CLANG_BUNDLE_ENTRY_BYTES;
+    const remainingEntries = count - index - 1;
     const minimumDirectoryEnd =
-      BigInt(nameOffset + (count - index - 1) * CLANG_BUNDLE_ENTRY_BYTES) +
+      BigInt(nameOffset + remainingEntries * CLANG_BUNDLE_ENTRY_BYTES) +
       rawNameSize;
     if (minimumDirectoryEnd > sourceEnd)
       rejectGpu("HIP bundle ID or following entry is outside its bundle");
     if (minimumDirectoryEnd > firstPayload)
       rejectGpu("HIP entry overlaps its bundle directory");
     const nameSize = Number(rawNameSize);
-    if (nameSize > maxIdBytes)
+    if (nameSize > maxIdBytes) {
+      const lastId =
+        remainingEntries === 0 &&
+        (minimumDirectoryEnd === sourceEnd || lastPayloadEnd === source.size);
       throw new BinaryResourceFailure(
         "structure",
         maxIdBytes,
         `HIP bundle ID exceeds ${String(maxIdBytes)} bytes`,
         "hip-bundle-id-bytes",
         "bytes",
+        lastId ? nameSize : { lowerBound: nameSize },
       );
-    if (nameOffset - base + nameSize > maxDirectoryBytes)
+    }
+    const minimumDirectoryBytes = Number(minimumDirectoryEnd) - base;
+    if (minimumDirectoryBytes > maxDirectoryBytes)
       throw new BinaryResourceFailure(
         "structure",
         maxDirectoryBytes,
         "HIP bundle directory exceeds its retained byte budget",
         "hip-bundle-directory-bytes",
         "bytes",
+        { lowerBound: minimumDirectoryBytes },
       );
     let name: string;
     try {
@@ -174,11 +184,11 @@ export const readCcobHeader = (
   if (!bytes.subarray(0, CCOB_MAGIC.length).equals(CCOB_MAGIC))
     rejectGpu("Invalid CCOB magic");
   if (bytes.length < 6)
-    rejectGpuTruncatedHeader("CCOB header is truncated", {
+    rejectTruncatedGpuRange("CCOB header is truncated", {
       format: HIP_BUNDLE_FORMAT,
       offset,
       availableBytes: bytes.length,
-      requiredBytes: 20,
+      requiredBytes: CCOB_MIN_HEADER_BYTES,
     });
   const reader = new BinaryReader(bytes, true, "ccob");
   const version = reader.u16(4);
@@ -189,7 +199,7 @@ export const readCcobHeader = (
     );
   const width = version === 1 ? 20 : version === 2 ? 24 : 32;
   if (bytes.length < width)
-    rejectGpuTruncatedHeader(
+    rejectTruncatedGpuRange(
       version === 2
         ? "CCOB v2 header is truncated"
         : version === 3
@@ -217,8 +227,15 @@ export const readCcobHeader = (
     decoded = reader.word(16, 64);
     hash = reader.word(24, 64);
   }
-  if (total < width || total > remaining)
-    rejectGpu("CCOB declared extent is invalid");
+  if (total < width) rejectGpu("CCOB declared extent is invalid");
+  if (total > remaining)
+    rejectTruncatedGpuRange("CCOB payload is truncated", {
+      format: HIP_BUNDLE_FORMAT,
+      offset: offset + width,
+      field: "payload",
+      availableBytes: remaining - width,
+      requiredBytes: total - width,
+    });
   return { version, method, width, total, decoded, hash };
 };
 
